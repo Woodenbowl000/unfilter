@@ -17,10 +17,12 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import com.unfilter.app.Mode
 import com.unfilter.app.R
 import com.unfilter.app.Status
 import com.unfilter.app.UnfilterApp
 import com.unfilter.app.VpnState
+import com.unfilter.app.core.AutoMemory
 import com.unfilter.app.core.DnsResolver
 import com.unfilter.app.core.ProxyServer
 import com.unfilter.app.ui.MainActivity
@@ -41,6 +43,7 @@ class UnfilterVpn : VpnService() {
     /** Whether the running tunnel carries IPv6 (only when the real network has it). */
     private var tunV6 = false
     private var netWatch: ConnectivityManager.NetworkCallback? = null
+    private var proxyOnly = false
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
@@ -66,16 +69,19 @@ class UnfilterVpn : VpnService() {
     }
 
     private fun startVpn() {
-        if (tun != null) return
+        if (tun != null || proxyOnly) return
         VpnState.error.value = null
         VpnState.status.value = Status.CONNECTING
         showNotification()
         val prefs = UnfilterApp.prefs
+        if (AutoMemory.count.value == 0) AutoMemory.load(prefs.learned)
+        if (prefs.mode == Mode.PROXY) return startProxyOnly()
         try {
             val user = "u" + UUID.randomUUID().toString().take(8)
             val pass = UUID.randomUUID().toString()
             val p = ProxyServer(
                 strategy = prefs.strategy,
+                fallbacks = prefs.fallbacks,
                 dns = DnsResolver(prefs.dns),
                 blockQuic = prefs.blockQuic,
                 auth = user to pass, // other apps on the phone can't use our proxy
@@ -134,7 +140,36 @@ class UnfilterVpn : VpnService() {
         }
     }
 
+    /** Proxy mode: no VPN, just the SOCKS5 proxy on a fixed local port for apps that support one. */
+    private fun startProxyOnly() {
+        val prefs = UnfilterApp.prefs
+        try {
+            proxy = ProxyServer(
+                strategy = prefs.strategy,
+                fallbacks = prefs.fallbacks,
+                dns = DnsResolver(prefs.dns),
+                blockQuic = prefs.blockQuic,
+                log = if (isDebuggable()) { m -> Log.d(TAG, m) } else { _ -> },
+                listenPort = prefs.proxyPort,
+            ).start()
+            proxyOnly = true
+            VpnState.status.value = Status.ON
+            showNotification()
+        } catch (e: java.net.BindException) {
+            stopVpn()
+            VpnState.error.value = "Port ${prefs.proxyPort} is already in use by another app. Pick another port in Settings."
+            stopSelf()
+        } catch (e: Exception) {
+            Log.e(TAG, "proxy start failed", e)
+            stopVpn()
+            VpnState.error.value = e.message ?: e.javaClass.simpleName
+            stopSelf()
+        }
+    }
+
     private fun stopVpn() {
+        if (AutoMemory.count.value > 0 || UnfilterApp.prefs.learned.isNotEmpty()) UnfilterApp.prefs.learned = AutoMemory.dump()
+        proxyOnly = false
         netWatch?.let { runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) } }
         netWatch = null
         runCatching { if (TProxyService.TProxyIsRunning()) TProxyService.TProxyStopService() }
@@ -190,8 +225,14 @@ class UnfilterVpn : VpnService() {
         )
         val n: Notification = NotificationCompat.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_stat)
-            .setContentTitle(if (on) "Unfilter is on" else "Connecting…")
-            .setContentText("Method: ${UnfilterApp.prefs.methodName}")
+            .setContentTitle(
+                when {
+                    !on -> "Connecting…"
+                    proxyOnly -> "Unfilter proxy on 127.0.0.1:${UnfilterApp.prefs.proxyPort}"
+                    else -> "Unfilter is on"
+                }
+            )
+            .setContentText("Method: ${UnfilterApp.prefs.methodName}" + if (UnfilterApp.prefs.auto) " · auto" else "")
             .setContentIntent(openAppIntent())
             .setOngoing(true)
             .setSilent(true)
@@ -227,7 +268,7 @@ class UnfilterVpn : VpnService() {
             ctx.startService(intent(ctx, ACTION_STOP))
         }
 
-        /** Re-applies settings that need a new tunnel (DNS, QUIC, IPv6, excluded apps). */
+        /** Re-applies settings that need a new tunnel (DNS, QUIC, IPv6, excluded apps, mode). */
         fun restartIfOn(ctx: Context) {
             if (VpnState.status.value != Status.OFF) ctx.startService(intent(ctx, ACTION_RESTART))
         }
@@ -235,7 +276,11 @@ class UnfilterVpn : VpnService() {
         /** A new method takes effect for new connections immediately, without reconnecting. */
         fun applyStrategy() {
             proxy?.strategy = UnfilterApp.prefs.strategy
+            proxy?.fallbacks = UnfilterApp.prefs.fallbacks
         }
+
+        /** Bytes [sent, received] through the running proxy, or null when off. */
+        fun traffic(): LongArray? = proxy?.let { longArrayOf(it.sent.get(), it.received.get()) }
 
         private fun intent(ctx: Context, action: String) = Intent(ctx, UnfilterVpn::class.java).setAction(action)
     }

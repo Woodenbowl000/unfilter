@@ -20,6 +20,7 @@ import java.net.SocketTimeoutException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -34,14 +35,25 @@ import java.util.concurrent.atomic.AtomicReference
 class ProxyServer(
     @Volatile var strategy: Strategy,
     private val dns: DnsResolver,
+    /** Auto mode: methods to fall back on when a site doesn't answer properly. Empty = off. */
+    @Volatile var fallbacks: List<Strategy> = emptyList(),
     private val blockQuic: Boolean = true,
     private val auth: Pair<String, String>? = null,
     /** Addresses that only exist inside the tunnel (the virtual DNS server); TCP to them is refused at once. */
     private val virtual: Set<InetAddress> = emptySet(),
     /** Diagnostics sink (debug builds log to logcat). */
     private val log: (String) -> Unit = {},
+    /** 0 = any free port. */
+    listenPort: Int = 0,
+    /** Ports whose connections auto mode may retry (the app always speaks first on these). */
+    private val autoPorts: Set<Int> = setOf(80, 443),
+    /** How long auto mode waits for the server's first answer before trying the next method. */
+    private val autoTimeoutMs: Int = 4000,
 ) : Closeable {
-    private val server = ServerSocket(0, 256, InetAddress.getByName("127.0.0.1"))
+    private val server = ServerSocket(listenPort, 256, InetAddress.getByName("127.0.0.1"))
+    /** Bytes app -> internet and internet -> app over TCP. */
+    val sent = AtomicLong()
+    val received = AtomicLong()
     val port: Int get() = server.localPort
 
     private val pool = Executors.newCachedThreadPool { r -> Thread(r, "unfilter-io").apply { isDaemon = true } }
@@ -137,43 +149,109 @@ class ProxyServer(
         if (targets.isEmpty()) { reply(out, 4); return }
         if (targets.first() in virtual) { reply(out, 5); return }
 
-        var remote: Socket? = null
+        var remote = open(targets, port)
+        if (remote == null) { log("connect failed ${targets.first()}:$port"); reply(out, 5); return }
+        try {
+            reply(out, 0)
+            client.soTimeout = 0
+            val fb = fallbacks
+            if (fb.isEmpty() || port !in autoPorts) {
+                // Server -> app runs from the start, so protocols where the server talks first still work
+                val back = startBack(client, remote)
+                val first = readFirst(inp, client) ?: return
+                sendFirst(remote, first, strategy)
+                forward(inp, remote, back)
+                return
+            }
+            val first = readFirst(inp, client) ?: return
+            val check = AutoCheck.of(first)
+            if (check == null) {
+                val back = startBack(client, remote)
+                sendFirst(remote, first, strategy)
+                forward(inp, remote, back)
+                return
+            }
+            val site = AutoCheck.siteName(first) ?: name ?: targets.first().hostAddress ?: "?"
+            remote = sendWithRetries(remote, first, check, site, fb, targets, port, out) ?: return
+            forward(inp, remote, startBack(client, remote))
+        } catch (e: Exception) {
+            log("relay error ${remote?.inetAddress}:$port: $e")
+        } finally {
+            remote?.let { release(it) }
+        }
+    }
+
+    private fun open(targets: List<InetAddress>, port: Int): Socket? {
         for (t in targets.take(2)) {
             val s = track(Socket())
             try {
                 s.connect(InetSocketAddress(t, port), 10_000)
-                remote = s
-                break
+                s.tcpNoDelay = true
+                return s
             } catch (e: IOException) {
                 release(s)
             }
         }
-        if (remote == null) { log("connect failed ${targets.first()}:$port"); reply(out, 5); return }
+        return null
+    }
 
-        try {
-            remote.tcpNoDelay = true
-            reply(out, 0)
-            client.soTimeout = 0
-            // Server -> app runs from the start, so protocols where the server talks first still work
-            val back = pool.submit {
-                try {
-                    pipe(remote.getInputStream(), client.getOutputStream())
-                    runCatching { client.shutdownOutput() }
-                } catch (_: IOException) {
-                    runCatching { client.close() }
-                    runCatching { remote.close() }
+    /**
+     * Auto mode: sends the first packet with each method in turn until the server's first answer looks
+     * real, then passes that answer to the app. The last method is used without judging, so a site that
+     * is simply down behaves exactly as it would without Unfilter.
+     */
+    private fun sendWithRetries(
+        firstSocket: Socket, first: ByteArray, check: AutoCheck, site: String,
+        fallbacks: List<Strategy>, targets: List<InetAddress>, port: Int, appOut: OutputStream,
+    ): Socket? {
+        val preferred = strategy
+        val order = AutoMemory.order(site, preferred, fallbacks, MAX_TRIES)
+        var s: Socket? = firstSocket
+        for ((i, st) in order.withIndex()) {
+            val sock = s ?: open(targets, port) ?: return null
+            s = null
+            val buf = ByteArray(16 * 1024)
+            var n = 0
+            val why = try {
+                sendFirst(sock, first, st)
+                if (i == order.lastIndex) {
+                    if (i > 0) { log("auto: $site, trying last method ${st.describe()}"); AutoMemory.forget(site) }
+                    return sock
                 }
+                sock.soTimeout = autoTimeoutMs
+                n = try { sock.getInputStream().read(buf) } catch (_: SocketTimeoutException) { -2 }
+                if (n == -2) "no answer" else check.problem(buf, n)
+            } catch (e: Exception) { // reset by the filter, or the trick itself failed
+                e.toString()
             }
-            val first = readFirst(inp, client) ?: return
-            sendFirst(remote, first)
-            pipe(inp, remote.getOutputStream())
-            runCatching { remote.shutdownOutput() }
-            runCatching { back.get(5, TimeUnit.MINUTES) }
-        } catch (e: Exception) {
-            log("relay error ${remote.inetAddress}:$port: $e")
-        } finally {
-            release(remote)
+            if (why == null) {
+                sock.soTimeout = 0
+                appOut.write(buf, 0, n)
+                received.addAndGet(n.toLong())
+                if (st == preferred) AutoMemory.forget(site) else AutoMemory.remember(site, st)
+                if (i > 0) log("auto: $site works with ${st.describe()}")
+                return sock
+            }
+            log("auto: $site blocked with ${st.describe()} ($why)")
+            release(sock)
         }
+        return null
+    }
+
+    private fun startBack(client: Socket, remote: Socket) = pool.submit {
+        try {
+            pipe(remote.getInputStream(), client.getOutputStream(), received)
+            runCatching { client.shutdownOutput() }
+        } catch (_: IOException) {
+            runCatching { client.close() }
+            runCatching { remote.close() }
+        }
+    }
+
+    private fun forward(inp: InputStream, remote: Socket, back: java.util.concurrent.Future<*>) {
+        pipe(inp, remote.getOutputStream(), sent)
+        runCatching { remote.shutdownOutput() }
+        runCatching { back.get(5, TimeUnit.MINUTES) }
     }
 
     /** Reads the app's first chunk; for TLS, waits briefly for the whole ClientHello record. */
@@ -199,8 +277,8 @@ class ProxyServer(
         return buf.copyOf(n)
     }
 
-    private fun sendFirst(remote: Socket, first: ByteArray) {
-        val s = strategy
+    private fun sendFirst(remote: Socket, first: ByteArray, s: Strategy) {
+        sent.addAndGet(first.size.toLong())
         val segs = Planner.plan(first, s)
         if (segs.size == 1 && segs[0].method == null) {
             remote.getOutputStream().write(segs[0].data)
@@ -209,13 +287,19 @@ class ProxyServer(
         }
     }
 
-    private fun pipe(from: InputStream, to: OutputStream) {
+    private fun pipe(from: InputStream, to: OutputStream, counter: AtomicLong) {
         val buf = ByteArray(32 * 1024)
         while (true) {
             val n = from.read(buf)
             if (n < 0) return
             to.write(buf, 0, n)
+            counter.addAndGet(n.toLong())
         }
+    }
+
+    private companion object {
+        /** Methods auto mode tries per connection before giving up. */
+        const val MAX_TRIES = 5
     }
 
     // ---------------------------------------------------------------- UDP

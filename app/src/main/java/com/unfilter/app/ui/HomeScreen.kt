@@ -56,10 +56,12 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.unfilter.app.Mode
 import com.unfilter.app.Status
+import com.unfilter.app.core.AutoMemory
 import com.unfilter.app.UnfilterApp
 import com.unfilter.app.VpnState
-import com.unfilter.app.vpn.TProxyService
+import com.unfilter.app.vpn.UnfilterVpn
 import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -99,7 +101,9 @@ fun HomeScreen(onConnect: () -> Unit, onDisconnect: () -> Unit, onFinder: () -> 
                 when (status) {
                     Status.OFF -> "Tap the button to open blocked sites"
                     Status.CONNECTING -> "Setting up…"
-                    Status.ON -> "Blocked sites should open now"
+                    Status.ON -> if (prefs.mode == Mode.PROXY)
+                        "Proxy running at 127.0.0.1:${prefs.proxyPort}\nSet it as a SOCKS5 proxy in your app"
+                    else "Blocked sites should open now"
                 },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -109,7 +113,15 @@ fun HomeScreen(onConnect: () -> Unit, onDisconnect: () -> Unit, onFinder: () -> 
             error?.let { ErrorCard(it) }
 
             Spacer(Modifier.height(28.dp))
-            InfoCard(Icons.Outlined.Tune, "Method", prefs.methodName, prefs.strategy.describe(), onSettings)
+            val learned by AutoMemory.count.collectAsState()
+            InfoCard(
+                Icons.Outlined.Tune, "Method",
+                prefs.methodName + if (prefs.auto) " + Auto" else "",
+                if (prefs.auto) "Blocked sites are retried with other methods automatically" +
+                    (if (learned > 0) " · learned $learned" else "")
+                else prefs.strategy.describe(),
+                onSettings,
+            )
             Spacer(Modifier.height(12.dp))
             val finding by FinderJob.running
             InfoCard(
@@ -166,9 +178,7 @@ private fun Traffic() {
     var text by remember { mutableStateOf("") }
     LaunchedEffect(Unit) {
         while (true) {
-            runCatching { TProxyService.TProxyGetStats() }.getOrNull()?.let {
-                text = "↑ ${bytes(it[1])}   ↓ ${bytes(it[3])}"
-            }
+            UnfilterVpn.traffic()?.let { text = "↑ ${bytes(it[0])}   ↓ ${bytes(it[1])}" }
             delay(1000)
         }
     }

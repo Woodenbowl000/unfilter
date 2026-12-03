@@ -137,4 +137,8 @@ object Presets {
     const val CUSTOM_ID = "custom"
 
     fun byId(id: String) = all.firstOrNull { it.id == id }
+
+    /** What auto mode falls back on after the chosen method: one of each kind of trick, strongest first. */
+    val autoFallbacks: List<Strategy> =
+        listOf("mixed", "fake", "disorder-host", "fake-mixed", "split", "disoob", "fake-near").map { byId(it)!!.strategy }
 }

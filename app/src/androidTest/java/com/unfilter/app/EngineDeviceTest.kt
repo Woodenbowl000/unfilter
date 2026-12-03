@@ -2,7 +2,12 @@ package com.unfilter.app
 
 import android.util.Log
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.unfilter.app.core.Anchor
+import com.unfilter.app.core.AutoMemory
+import com.unfilter.app.core.Cut
 import com.unfilter.app.core.DnsMode
+import com.unfilter.app.core.Method
+import com.unfilter.app.core.Pos
 import com.unfilter.app.core.DnsResolver
 import com.unfilter.app.core.Finder
 import com.unfilter.app.core.Presets
@@ -119,6 +124,41 @@ class EngineDeviceTest {
                 i.read()
                 assertEquals(0xff, i.read())
             }
+        } finally {
+            proxy.close()
+        }
+    }
+
+    @Test fun autoModeKeepsSitesWorking() {
+        AutoMemory.clear()
+        val proxy = ProxyServer(Presets.byId(Presets.DEFAULT_ID)!!.strategy, dns, fallbacks = Presets.autoFallbacks).start()
+        try {
+            val res = sites.map { it to Finder.openSite(proxy.port, it) }
+            Log.i(TAG, "auto: $res, learned ${AutoMemory.dump()}")
+            assertTrue("broken with auto: $res", res.all { it.second })
+        } finally {
+            proxy.close()
+        }
+    }
+
+    /**
+     * A decoy with TTL 64 reaches the real server, so it receives a hello for a scrambled name: a broken
+     * first method. Auto mode must notice the server's refusal and recover with a working method.
+     */
+    @Test fun autoModeRecoversFromABrokenMethod() {
+        AutoMemory.clear()
+        val broken = Strategy(listOf(Cut(Method.FAKE, Pos(1, Anchor.HOST_END))), fakeTtl = 64)
+        val logs = ArrayList<String>()
+        val site = "www.cloudflare.com"
+        ProxyServer(broken, dns).start().let { p ->
+            try { Log.i(TAG, "broken alone opens $site: ${Finder.openSite(p.port, site)}") } finally { p.close() }
+        }
+        val proxy = ProxyServer(broken, dns, fallbacks = Presets.autoFallbacks, log = { synchronized(logs) { logs += it } }).start()
+        try {
+            val ok = Finder.openSite(proxy.port, site)
+            Log.i(TAG, "auto with broken first method: $ok; ${logs.filter { it.startsWith("auto") }}")
+            assertTrue("auto didn't recover: $logs", ok)
+            assertTrue("nothing learned", AutoMemory.get(site) != null)
         } finally {
             proxy.close()
         }

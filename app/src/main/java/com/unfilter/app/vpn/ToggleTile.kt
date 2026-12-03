@@ -7,7 +7,9 @@ import android.net.VpnService
 import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
+import com.unfilter.app.Mode
 import com.unfilter.app.Status
+import com.unfilter.app.UnfilterApp
 import com.unfilter.app.VpnState
 import com.unfilter.app.ui.MainActivity
 import kotlinx.coroutines.CoroutineScope
@@ -35,7 +37,8 @@ class ToggleTile : TileService() {
             return
         }
         // First time (no VPN permission yet) or a start the system refuses: open the app instead
-        val ok = VpnService.prepare(this) == null && runCatching { UnfilterVpn.start(this) }.isSuccess
+        val ready = UnfilterApp.prefs.mode == Mode.PROXY || VpnService.prepare(this) == null
+        val ok = ready && runCatching { UnfilterVpn.start(this) }.isSuccess
         if (!ok) openApp()
     }
 

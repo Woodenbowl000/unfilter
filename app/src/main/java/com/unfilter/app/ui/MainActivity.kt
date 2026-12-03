@@ -16,6 +16,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import com.unfilter.app.Mode
+import com.unfilter.app.UnfilterApp
 import com.unfilter.app.VpnState
 import com.unfilter.app.vpn.UnfilterVpn
 
@@ -67,7 +69,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun connectNow() {
-        val ask = VpnService.prepare(this)
+        val ask = if (UnfilterApp.prefs.mode == Mode.PROXY) null else VpnService.prepare(this)
         if (ask != null) vpnPermission.launch(ask) else UnfilterVpn.start(this)
     }
 

@@ -8,6 +8,14 @@ import com.unfilter.app.core.Strategy
 import kotlin.properties.ReadWriteProperty
 import kotlin.reflect.KProperty
 
+/** How other apps reach Unfilter. */
+enum class Mode {
+    /** Captures every app's traffic through Android's VPN slot. */
+    VPN,
+    /** Only a SOCKS5 proxy on 127.0.0.1, for apps (or another VPN like AdGuard) that can use one. */
+    PROXY,
+}
+
 /** Settings, persisted and observable by Compose. */
 class Prefs(ctx: Context) {
     private val sp = ctx.getSharedPreferences("settings", Context.MODE_PRIVATE)
@@ -39,6 +47,12 @@ class Prefs(ctx: Context) {
     var ipv6 by bool("ipv6", true)
     var excludedApps by lines("excluded", emptyList())
     var sites by lines("sites", DEFAULT_SITES)
+    /** Auto mode: retry blocked sites with other methods and remember what worked. */
+    var auto by bool("auto", true)
+    /** Methods auto mode learned per site (see AutoMemory). Saved when the connection stops. */
+    var learned by lines("learned", emptyList())
+    var mode by Pref("mode", Mode.VPN, { s -> Mode.entries.firstOrNull { it.name == s } }, { it.name })
+    var proxyPort by Pref("proxy_port", 1080, { it?.toIntOrNull() }, { it.toString() })
     /** One-line result of the last "Find what works", shown on the home screen. */
     var finderNote by str("finder_note", "")
 
@@ -47,6 +61,9 @@ class Prefs(ctx: Context) {
 
     val methodName: String
         get() = if (presetId == Presets.CUSTOM_ID) "Custom" else Presets.byId(presetId)?.name ?: "Record split + disorder"
+
+    /** Fallback methods for auto mode, or none when it's off. */
+    val fallbacks: List<Strategy> get() = if (auto) Presets.autoFallbacks else emptyList()
 
     companion object {
         val DEFAULT_SITES = listOf(

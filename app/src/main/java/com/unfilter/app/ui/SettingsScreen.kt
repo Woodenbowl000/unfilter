@@ -33,13 +33,26 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import com.unfilter.app.BuildConfigInfo
+import com.unfilter.app.Mode
+import com.unfilter.app.core.AutoMemory
 import com.unfilter.app.UnfilterApp
 import com.unfilter.app.core.Anchor
 import com.unfilter.app.core.Cut
@@ -65,6 +78,25 @@ fun SettingsScreen(onBack: () -> Unit, onApps: () -> Unit) {
     ) { pad ->
         LazyColumn(Modifier.padding(pad).fillMaxSize()) {
             section("Unblocking method", "Changes apply to new connections right away.")
+            item("auto") {
+                SwitchRow(
+                    "Auto mode (recommended)",
+                    "If a site doesn't open, Unfilter tries other methods for it and remembers the one that works",
+                    prefs.auto,
+                ) { prefs.auto = it; UnfilterVpn.applyStrategy() }
+                val learned by AutoMemory.count.collectAsState()
+                if (prefs.auto && learned > 0) Row(
+                    Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "Learned a method for $learned ${if (learned == 1) "site" else "sites"}",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = { AutoMemory.clear(); prefs.learned = emptyList() }) { Text("Forget") }
+                }
+            }
             Presets.all.forEach { p ->
                 item(p.id) {
                     RadioRow(prefs.presetId == p.id, p.name, p.blurb, p.strategy.describe()) {
@@ -91,6 +123,23 @@ fun SettingsScreen(onBack: () -> Unit, onApps: () -> Unit) {
                 }
             }
 
+            section("How apps connect")
+            item("mode-vpn") {
+                RadioRow(prefs.mode == Mode.VPN, "Whole phone (VPN)", "Every app goes through Unfilter. Uses Android's VPN slot.") {
+                    prefs.mode = Mode.VPN; UnfilterVpn.restartIfOn(ctx)
+                }
+            }
+            item("mode-proxy") {
+                RadioRow(
+                    prefs.mode == Mode.PROXY, "Proxy only",
+                    "Runs a SOCKS5 proxy on this phone for apps that support one (AdGuard, Telegram, browsers). " +
+                        "Keeps your VPN slot free. Any app on this phone can use the proxy.",
+                ) {
+                    prefs.mode = Mode.PROXY; UnfilterVpn.restartIfOn(ctx)
+                }
+                if (prefs.mode == Mode.PROXY) PortEditor()
+            }
+
             section("Connection")
             item("quic") {
                 SwitchRow(
@@ -99,12 +148,12 @@ fun SettingsScreen(onBack: () -> Unit, onApps: () -> Unit) {
                     prefs.blockQuic,
                 ) { prefs.blockQuic = it; UnfilterVpn.restartIfOn(ctx) }
             }
-            item("ipv6") {
+            if (prefs.mode == Mode.VPN) item("ipv6") {
                 SwitchRow("IPv6", "Used automatically when your network has IPv6. Turn off if some sites stop loading.", prefs.ipv6) {
                     prefs.ipv6 = it; UnfilterVpn.restartIfOn(ctx)
                 }
             }
-            item("apps") {
+            if (prefs.mode == Mode.VPN) item("apps") {
                 Row(
                     Modifier.fillMaxWidth().clickable(onClick = onApps).padding(horizontal = 20.dp, vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -182,6 +231,35 @@ private fun SwitchRow(title: String, sub: String, checked: Boolean, onChange: (B
         }
         Spacer(Modifier.width(12.dp))
         Switch(checked = checked, onCheckedChange = null)
+    }
+}
+
+@Composable
+private fun PortEditor() {
+    val prefs = UnfilterApp.prefs
+    val ctx = LocalContext.current
+    var text by remember { mutableStateOf(prefs.proxyPort.toString()) }
+    val port = text.toIntOrNull()?.takeIf { it in 1024..65535 }
+    fun apply() {
+        if (port != null && port != prefs.proxyPort) { prefs.proxyPort = port; UnfilterVpn.restartIfOn(ctx) }
+    }
+    Column(Modifier.fillMaxWidth().padding(start = 60.dp, end = 20.dp, bottom = 8.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                value = text, onValueChange = { v -> text = v.filter(Char::isDigit).take(5) },
+                label = { Text("Port") }, singleLine = true, isError = port == null,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { apply() }),
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.width(8.dp))
+            TextButton(onClick = ::apply, enabled = port != null && port != prefs.proxyPort) { Text("Apply") }
+        }
+        Text(
+            "In your app, set a SOCKS5 proxy: server 127.0.0.1, port ${prefs.proxyPort}, no password.",
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(top = 4.dp),
+        )
     }
 }
 
