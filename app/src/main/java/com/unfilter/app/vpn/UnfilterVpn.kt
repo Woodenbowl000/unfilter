@@ -280,7 +280,7 @@ class UnfilterVpn : VpnService() {
         }
 
         /** Bytes [sent, received] through the running proxy, or null when off. */
-        fun traffic(): LongArray? = proxy?.let { longArrayOf(it.sent.get(), it.received.get()) }
+        fun traffic(): LongArray? = proxy?.let { longArrayOf(it.sentBytes(), it.receivedBytes()) }
 
         private fun intent(ctx: Context, action: String) = Intent(ctx, UnfilterVpn::class.java).setAction(action)
     }

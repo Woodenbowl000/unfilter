@@ -15,6 +15,18 @@ object Native {
     /** Whether the kernel supports the MD5 option (needed for decoys that the server drops). */
     @JvmStatic external fun md5Supported(): Boolean
 
+    /** Starts a zero-copy relay engine (one epoll thread). Returns a handle, or 0 on failure. */
+    @JvmStatic external fun relayCreate(): Long
+
+    /** Hands a connected pair to the relay, which takes ownership of both descriptors. 0 or -errno. */
+    @JvmStatic external fun relayAdd(handle: Long, appFd: Int, serverFd: Int): Int
+
+    /** [bytes app -> server, bytes server -> app, open connections]. */
+    @JvmStatic external fun relayStats(handle: Long): LongArray
+
+    /** Closes every connection and stops the thread. */
+    @JvmStatic external fun relayDestroy(handle: Long)
+
     /** The socket's current (default) TTL. */
     @JvmStatic external fun getTtl(fd: Int): Int
 }

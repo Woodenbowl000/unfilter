@@ -1,8 +1,10 @@
 package com.unfilter.app.core
 
 import android.os.ParcelFileDescriptor
+import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
+import android.system.StructPollfd
 import java.io.Closeable
 import java.io.DataInputStream
 import java.io.IOException
@@ -20,6 +22,11 @@ import java.net.SocketTimeoutException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.nio.ByteBuffer
+import java.nio.channels.DatagramChannel
+import java.nio.channels.SelectionKey
+import java.nio.channels.Selector
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
@@ -49,15 +56,39 @@ class ProxyServer(
     private val autoPorts: Set<Int> = setOf(80, 443),
     /** How long auto mode waits for the server's first answer before trying the next method. */
     private val autoTimeoutMs: Int = 4000,
+    /** Use the native zero-copy relay after the first packet (falls back to Java threads if unavailable). */
+    nativeRelay: Boolean = true,
+    /** A UDP association with no datagrams for this long is closed (the tunnel opens a new one if needed). */
+    private val udpIdleMs: Long = 60_000,
 ) : Closeable {
     private val server = ServerSocket(listenPort, 256, InetAddress.getByName("127.0.0.1"))
-    /** Bytes app -> internet and internet -> app over TCP. */
-    val sent = AtomicLong()
-    val received = AtomicLong()
+    /** Bytes moved by the Java side (first packets, auto checks, Java relay). */
+    private val sent = AtomicLong()
+    private val received = AtomicLong()
     val port: Int get() = server.localPort
 
-    // Relay threads only copy buffers: a small stack keeps hundreds of open connections cheap
-    private val pool = Executors.newCachedThreadPool { r -> Thread(null, r, "unfilter-io", 256 * 1024).apply { isDaemon = true } }
+    /**
+     * After the first packet, connections are handed to the native relay (relay.c): one epoll thread moves
+     * the bytes with splice(), inside the kernel. 0 = unavailable (JVM tests), then Java threads relay.
+     */
+    private val relay: Long = if (nativeRelay) runCatching { Native.relayCreate() }.getOrDefault(0L) else 0L
+    private val relayLock = Any()
+    private var relayAlive = relay != 0L
+
+    private fun relayStats(): LongArray? = synchronized(relayLock) { if (relayAlive) Native.relayStats(relay) else null }
+
+    /** Bytes app -> internet over TCP. */
+    fun sentBytes(): Long = sent.get() + (relayStats()?.get(0) ?: 0L)
+    /** Bytes internet -> app over TCP. */
+    fun receivedBytes(): Long = received.get() + (relayStats()?.get(1) ?: 0L)
+    /** Connections currently in the native relay. */
+    fun relayedConnections(): Long = relayStats()?.get(2) ?: 0L
+
+    // Threads handle a connection's start (handshake, first packet, auto checks) and then return; idle ones
+    // exit after 10 s. A small stack keeps bursts cheap.
+    private val pool = java.util.concurrent.ThreadPoolExecutor(
+        0, Int.MAX_VALUE, 10, TimeUnit.SECONDS, java.util.concurrent.SynchronousQueue(),
+    ) { r -> Thread(null, r, "unfilter-io", 256 * 1024).apply { isDaemon = true } }
     private val live = ConcurrentHashMap.newKeySet<Closeable>()
     @Volatile private var closed = false
 
@@ -81,6 +112,70 @@ class ProxyServer(
         live.forEach { runCatching { it.close() } }
         live.clear()
         pool.shutdownNow()
+        udp.shutdown()
+        synchronized(relayLock) {
+            if (relayAlive) {
+                relayAlive = false
+                Native.relayDestroy(relay)
+            }
+        }
+    }
+
+    /**
+     * Gives both sockets to the native relay. The relay gets its own copies of the descriptors, so the
+     * Java sockets are closed as usual by the caller. False if the relay can't take it (then the caller
+     * relays in Java; the Java sockets are untouched).
+     */
+    private fun handOff(client: Socket, remote: Socket): Boolean {
+        if (relay == 0L) return false
+        val a = ParcelFileDescriptor.fromSocket(client)
+        val b = try {
+            ParcelFileDescriptor.fromSocket(remote)
+        } catch (e: Exception) {
+            a.close(); return false
+        }
+        val r = synchronized(relayLock) {
+            if (!relayAlive) { a.close(); b.close(); return true } // shutting down: just let it close
+            Native.relayAdd(relay, a.detachFd(), b.detachFd())
+        }
+        if (r != 0) log("relay refused a connection ($r), using Java")
+        return r == 0
+    }
+
+    /**
+     * Waits until one side sends something. True: the app spoke first (normal: it sends a hello or a
+     * request). False: the server spoke first (mail, SSH...), so there is no first packet to reshape.
+     * Null: the app went away, or the proxy is shutting down.
+     */
+    private fun appSpeaksFirst(client: Socket, remote: Socket): Boolean? {
+        val a = ParcelFileDescriptor.fromSocket(client)
+        val b = ParcelFileDescriptor.fromSocket(remote)
+        try {
+            val fds = arrayOf(
+                StructPollfd().apply { fd = a.fileDescriptor; events = OsConstants.POLLIN.toShort() },
+                StructPollfd().apply { fd = b.fileDescriptor; events = OsConstants.POLLIN.toShort() },
+            )
+            while (!closed) {
+                val n = try {
+                    Os.poll(fds, 1000)
+                } catch (e: ErrnoException) {
+                    if (e.errno == OsConstants.EINTR) continue else throw e
+                }
+                if (n <= 0) continue
+                val ra = fds[0].revents.toInt()
+                if (ra and OsConstants.POLLIN != 0) return true // data (or EOF, which readFirst handles)
+                if (fds[1].revents.toInt() != 0) return false
+                if (ra != 0) return null
+            }
+            return null
+        } finally {
+            a.close(); b.close()
+        }
+    }
+
+    /** Relays the rest of the connection: natively if possible, else with two Java threads. */
+    private fun relayRest(client: Socket, inp: InputStream, remote: Socket) {
+        if (!handOff(client, remote)) forward(inp, remote, startBack(client, remote))
     }
 
     private fun <T : Closeable> track(c: T): T = c.also { live += it }
@@ -91,6 +186,7 @@ class ProxyServer(
 
     private fun handle(client: Socket) {
         track(client)
+        var kept = false // a UDP association owns the control connection from then on
         try {
             client.tcpNoDelay = true
             client.soTimeout = 20_000
@@ -120,13 +216,13 @@ class ProxyServer(
             log("cmd=$cmd ${name ?: ip?.hostAddress}:$port")
             when (cmd) {
                 1 -> connect(client, inp, out, name, ip, port)
-                3 -> associate(client, inp, out)
+                3 -> kept = associate(client, out)
                 else -> reply(out, 7)
             }
         } catch (e: Exception) {
             log("session error: $e")
         } finally {
-            release(client)
+            if (!kept) release(client)
         }
     }
 
@@ -156,25 +252,34 @@ class ProxyServer(
             reply(out, 0)
             client.soTimeout = 0
             val fb = fallbacks
-            if (fb.isEmpty() || port !in autoPorts) {
-                // Server -> app runs from the start, so protocols where the server talks first still work
+            val auto = fb.isNotEmpty() && port in autoPorts
+            if (relay == 0L && !auto) {
+                // Java relay: server -> app runs from the start, so protocols where the server talks first work
                 val back = startBack(client, remote)
                 val first = readFirst(inp, client) ?: return
                 sendFirst(remote, first, strategy)
                 forward(inp, remote, back)
                 return
             }
+            if (!auto) {
+                when (appSpeaksFirst(client, remote)) {
+                    null -> return
+                    true -> sendFirst(remote, readFirst(inp, client) ?: return, strategy)
+                    false -> {} // the server talks first: nothing to reshape
+                }
+                relayRest(client, inp, remote)
+                return
+            }
             val first = readFirst(inp, client) ?: return
             val check = AutoCheck.of(first)
             if (check == null) {
-                val back = startBack(client, remote)
                 sendFirst(remote, first, strategy)
-                forward(inp, remote, back)
+                relayRest(client, inp, remote)
                 return
             }
             val site = AutoCheck.siteName(first) ?: name ?: targets.first().hostAddress ?: "?"
             remote = sendWithRetries(remote, first, check, site, fb, targets, port, out) ?: return
-            forward(inp, remote, startBack(client, remote))
+            relayRest(client, inp, remote)
         } catch (e: Exception) {
             log("relay error ${remote?.inetAddress}:$port: $e")
         } finally {
@@ -309,87 +414,187 @@ class ProxyServer(
 
     // ---------------------------------------------------------------- UDP
 
-    private fun associate(client: Socket, inp: InputStream, out: OutputStream) {
+    private val udp = UdpHub()
+
+    /**
+     * Opens a UDP association: a local relay socket the tunnel sends datagrams to, and an outside socket.
+     * Both are served by the shared [UdpHub] thread; nothing blocks here. Returns true when the association
+     * took over [client] (the control connection), so the caller must not close it.
+     */
+    private fun associate(client: Socket, out: OutputStream): Boolean {
         val local = InetAddress.getByName("127.0.0.1")
-        val relay = track(DatagramSocket(0, local))
-        val ext = track(DatagramSocket())
-        val peer = AtomicReference<SocketAddress?>(null)
+        val relay = DatagramChannel.open()
+        val ext = DatagramChannel.open()
         try {
-            reply(out, 0, local, relay.localPort)
-            pool.execute { udpOut(relay, ext, peer) }
-            pool.execute { udpIn(relay, ext, peer) }
+            relay.bind(InetSocketAddress(local, 0)).configureBlocking(false)
+            ext.bind(null).configureBlocking(false)
+            reply(out, 0, local, (relay.localAddress as InetSocketAddress).port)
             client.soTimeout = 0
-            while (inp.read() >= 0) { /* the association lives as long as this TCP connection */ }
-        } catch (_: IOException) {
-        } finally {
-            release(relay)
-            release(ext)
+        } catch (e: IOException) {
+            runCatching { relay.close() }; runCatching { ext.close() }
+            return false
         }
+        udp.add(Assoc(client, relay, ext))
+        return true
     }
 
-    /** App -> internet. Datagram: RSV(2) FRAG(1) ATYP(1) ADDR PORT(2) DATA. */
-    private fun udpOut(relay: DatagramSocket, ext: DatagramSocket, peer: AtomicReference<SocketAddress?>) {
-        val buf = ByteArray(65535)
-        val p = DatagramPacket(buf, buf.size)
-        try {
-            while (true) {
-                p.setData(buf)
-                relay.receive(p)
-                peer.set(p.socketAddress)
-                val n = p.length
-                if (n < 10 || buf[2] != 0.toByte()) continue // fragments aren't used by anyone in practice
-                var off = 4
-                val addr: InetAddress? = when (buf[3].toInt()) {
-                    1 -> InetAddress.getByAddress(buf.copyOfRange(4, 8)).also { off = 8 }
-                    4 -> InetAddress.getByAddress(buf.copyOfRange(4, 20)).also { off = 20 }
-                    3 -> {
-                        val len = buf[4].toInt() and 0xff
-                        val name = String(buf, 5, len, Charsets.ISO_8859_1)
-                        off = 5 + len
-                        dns.resolve(name).firstOrNull()
+    private class Assoc(val control: Socket, val relay: DatagramChannel, val ext: DatagramChannel) {
+        /** Where the tunnel's datagrams come from; answers go back there. */
+        @Volatile var peer: SocketAddress? = null
+        @Volatile var last = System.currentTimeMillis()
+    }
+
+    /**
+     * Every UDP association on one thread: a selector over all relay and outside sockets. DNS answers
+     * (encrypted, may take a moment) and name lookups run on the pool and send from there; DatagramChannel
+     * allows a send while another thread receives.
+     */
+    private inner class UdpHub : Runnable {
+        private val selector: Selector = Selector.open()
+        private val pending = ConcurrentLinkedQueue<Assoc>()
+        private val all = HashSet<Assoc>() // hub thread only
+        private val buf: ByteBuffer = ByteBuffer.allocateDirect(65536)
+        private var thread: Thread? = null
+        @Volatile private var stopped = false
+
+        val count: Int get() = all.size
+
+        @Synchronized fun add(a: Assoc) {
+            if (stopped) { closeAssoc(a); return }
+            pending.add(a)
+            if (thread == null) thread = Thread(null, this, "unfilter-udp", 256 * 1024).apply { isDaemon = true; start() }
+            selector.wakeup()
+        }
+
+        @Synchronized fun shutdown() {
+            stopped = true
+            runCatching { selector.wakeup() }
+            if (thread == null) {
+                pending.forEach { closeAssoc(it) }
+                runCatching { selector.close() }
+            }
+        }
+
+        override fun run() {
+            var lastSweep = System.currentTimeMillis()
+            try {
+                while (!stopped) {
+                    selector.select(5000)
+                    while (true) {
+                        val a = pending.poll() ?: break
+                        try {
+                            a.relay.register(selector, SelectionKey.OP_READ, a to true)
+                            a.ext.register(selector, SelectionKey.OP_READ, a to false)
+                            all += a
+                        } catch (e: IOException) {
+                            closeAssoc(a)
+                        }
                     }
-                    else -> null
+                    val keys = selector.selectedKeys().iterator()
+                    while (keys.hasNext()) {
+                        val k = keys.next(); keys.remove()
+                        val (a, fromApp) = k.attachment() as Pair<*, *>; a as Assoc; fromApp as Boolean
+                        try {
+                            if (fromApp) fromApp(a) else fromNet(a)
+                        } catch (e: IOException) {
+                            all -= a; closeAssoc(a)
+                        }
+                    }
+                    val now = System.currentTimeMillis()
+                    if (now - lastSweep > 5000) {
+                        lastSweep = now
+                        all.filter { now - it.last > udpIdleMs || it.control.isClosed }.forEach { all -= it; closeAssoc(it) }
+                    }
+                }
+            } catch (e: Exception) {
+                log("udp hub stopped: $e")
+            } finally {
+                all.forEach { closeAssoc(it) }
+                all.clear()
+                while (true) closeAssoc(pending.poll() ?: break)
+                runCatching { selector.close() }
+            }
+        }
+
+        /** App -> internet. Datagram: RSV(2) FRAG(1) ATYP(1) ADDR PORT(2) DATA. */
+        private fun fromApp(a: Assoc) {
+            while (true) {
+                buf.clear()
+                val from = a.relay.receive(buf) ?: return
+                buf.flip()
+                val b = ByteArray(buf.remaining()).also { buf.get(it) }
+                a.peer = from
+                a.last = System.currentTimeMillis()
+                val n = b.size
+                if (n < 10 || b[2] != 0.toByte()) continue // fragments aren't used by anyone in practice
+                var off: Int
+                var name: String? = null
+                val addr: InetAddress? = when (b[3].toInt()) {
+                    1 -> { off = 8; InetAddress.getByAddress(b.copyOfRange(4, 8)) }
+                    4 -> { off = 20; if (n < 22) continue; InetAddress.getByAddress(b.copyOfRange(4, 20)) }
+                    3 -> {
+                        val len = b[4].toInt() and 0xff
+                        off = 5 + len
+                        if (off + 2 > n) continue
+                        name = String(b, 5, len, Charsets.ISO_8859_1)
+                        null
+                    }
+                    else -> continue
                 }
                 if (off + 2 > n) continue
-                val port = ((buf[off].toInt() and 0xff) shl 8) or (buf[off + 1].toInt() and 0xff)
+                val port = ((b[off].toInt() and 0xff) shl 8) or (b[off + 1].toInt() and 0xff)
                 off += 2
-                val header = buf.copyOf(off)
-                val data = buf.copyOfRange(off, n)
+                val header = b.copyOf(off)
+                val data = b.copyOfRange(off, n)
 
-                if (port == 53) {
-                    val to = p.socketAddress
-                    pool.execute {
+                when {
+                    port == 53 -> pool.execute {
                         val answer = dns.query(data) ?: return@execute
-                        runCatching { relay.send(DatagramPacket(header + answer, header.size + answer.size, to)) }
+                        runCatching { a.relay.send(ByteBuffer.wrap(header + answer), from) }
                     }
-                    continue
+                    blockQuic && port == 443 -> {}
+                    name != null -> pool.execute {
+                        val ip = dns.resolve(name).firstOrNull() ?: return@execute
+                        if (ip !in virtual) runCatching { a.ext.send(ByteBuffer.wrap(data), InetSocketAddress(ip, port)) }
+                    }
+                    addr == null || addr in virtual -> {}
+                    else -> runCatching { a.ext.send(ByteBuffer.wrap(data), InetSocketAddress(addr, port)) }
                 }
-                if (blockQuic && port == 443) continue
-                if (addr == null || addr in virtual) continue
-                runCatching { ext.send(DatagramPacket(data, data.size, InetSocketAddress(addr, port))) }
             }
-        } catch (_: IOException) {
+        }
+
+        /** Internet -> app. */
+        private fun fromNet(a: Assoc) {
+            while (true) {
+                buf.clear()
+                val from = a.ext.receive(buf) as InetSocketAddress? ?: return
+                buf.flip()
+                val to = a.peer ?: continue
+                a.last = System.currentTimeMillis()
+                val ip = from.address.let { if (it is java.net.Inet6Address && isV4Mapped(it)) InetAddress.getByAddress(it.address.copyOfRange(12, 16)) else it }
+                val raw = ip.address
+                val header = byteArrayOf(0, 0, 0, if (raw.size == 4) 1 else 4) + raw +
+                    byteArrayOf((from.port shr 8).toByte(), from.port.toByte())
+                val out = ByteBuffer.allocate(header.size + buf.remaining()).put(header).put(buf)
+                out.flip()
+                a.relay.send(out, to)
+            }
+        }
+
+        private fun isV4Mapped(a: java.net.Inet6Address): Boolean {
+            val b = a.address
+            return (0 until 10).all { b[it] == 0.toByte() } && b[10] == 0xff.toByte() && b[11] == 0xff.toByte()
+        }
+
+        private fun closeAssoc(a: Assoc) {
+            runCatching { a.relay.close() }
+            runCatching { a.ext.close() }
+            release(a.control)
         }
     }
 
-    /** Internet -> app. */
-    private fun udpIn(relay: DatagramSocket, ext: DatagramSocket, peer: AtomicReference<SocketAddress?>) {
-        val buf = ByteArray(65535)
-        val p = DatagramPacket(buf, buf.size)
-        try {
-            while (true) {
-                p.setData(buf)
-                ext.receive(p)
-                val to = peer.get() ?: continue
-                val a = p.address.address
-                val header = byteArrayOf(0, 0, 0, if (p.address is Inet4Address) 1 else 4) + a +
-                    byteArrayOf((p.port shr 8).toByte(), p.port.toByte())
-                val pkt = header + buf.copyOf(p.length)
-                relay.send(DatagramPacket(pkt, pkt.size, to))
-            }
-        } catch (_: IOException) {
-        }
-    }
+    /** Open UDP associations (for tests and diagnostics). */
+    fun udpAssociations(): Int = udp.count
 }
 
 /**

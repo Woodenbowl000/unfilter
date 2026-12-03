@@ -11,16 +11,26 @@ to the sites, the IP address doesn't change, and it is not a privacy VPN.
 ## How it works
 
 ```
-apps ──► Android VpnService (TUN) ──► hev-socks5-tunnel (native, lwIP) ──► ProxyServer (Kotlin, 127.0.0.1)
-                                                                              │ first packet reshaped
+apps ──► Android VpnService (TUN) ──► hev-socks5-tunnel (native, lwIP) ──► ProxyServer (127.0.0.1)
+                                                                              │ Kotlin: handshake, first packet
+                                                                              │ reshaped, auto-mode check
                                                                               ▼
-                                                                         real network
+                                                    relay.c: one epoll thread, splice() zero-copy ──► network
+                                                    UdpHub: one NIO thread for every UDP association
 ```
 
 * `vpn/UnfilterVpn.kt`: captures traffic and excludes our own app, so the proxy's sockets reach the real network.
   IPv6 is offered to apps only when the real network has it.
 * `core/ProxyServer.kt`: local SOCKS5 (random user/password per session). TCP: the first packet goes through
-  the planner. UDP: DNS (port 53) is answered over DNS-over-HTTPS, and QUIC (UDP 443) is dropped so browsers use TCP.
+  the planner. After that, the connection is handed to the native relay. UDP: DNS (port 53) is answered over
+  DNS-over-HTTPS, and QUIC (UDP 443) is dropped so browsers use TCP. HTTPS DNS records pass through, so browsers can
+  still use Encrypted Client Hello.
+* `jni/unfilter/relay.c`: after the first packet, both sockets go to one epoll thread that moves the bytes with
+  `splice()`, socket to pipe to socket inside the kernel, never copied into the app. A direction reads only when
+  its pipe is empty, so backpressure is natural. Half-close is passed on with `shutdown()`. Connections where the
+  server talks first (mail, SSH) are detected with `poll()` and handed over straight away.
+* **UdpHub**: every UDP association shares one NIO selector thread. Encrypted DNS lookups run as short pool tasks.
+  Idle associations close after 60 s.
 * `core/Desync.kt`: finds the SNI/Host and plans the pieces. The tricks are:
   * **split / multisplit**: send the name in two or three separate TCP segments.
   * **disorder**: one piece with TTL 1, which the kernel resends out of order.
@@ -60,6 +70,20 @@ apps ──► Android VpnService (TUN) ──► hev-socks5-tunnel (native, lwI
 * `core/Finder.kt`: "Find what works". It tries every preset on the test sites and picks the best. Sites that
   don't answer even when asked for a harmless name are reported as blocked by IP, which no trick can fix.
 
+## Efficiency
+
+Measured on the test phone (`RelayBenchTest`, local servers so the network isn't what's measured):
+
+| | Kotlin relay (0.3) | native relay (0.4) |
+|---|---|---|
+| throughput, A/B in the same run, median of 4 | 312 MB/s | **739 MB/s** |
+| CPU per 128 MB (incl. the test's own client+server) | 673 ms | **324 ms** |
+| threads for 300 idle connections | 600 | **0** (plus the one relay thread) |
+| app threads after browsing 6 sites (63 TCP, 127 UDP sessions) | 135 | **53** (1 relay, 1 UDP, ~7 short-lived) |
+
+Integrity: 32 parallel 4 MB echo transfers, checked with CRC32, all intact. Server-first protocols and half-close
+are covered by their own tests.
+
 ## Research behind the methods
 
 * Niere, Lange, Merget, Somorovsky, *Transport Layer Obscurity: Circumventing SNI Censorship on the TLS-Layer*,
@@ -90,6 +114,9 @@ gradle connectedDebugAndroidTest            # on-device engine tests (needs inte
 `PlannerTest` checks that every preset, with the name anywhere in the hello, leaves the handshake bytes exactly
 as the browser wrote them, and only re-frames them. `FakeRaceTest` sends TTL-64 decoys of 16, 600 and 1400 bytes
 and checks that the server always receives the decoy first, so there is no race between sending and rewriting.
+
+`UdpTest` (JVM) runs 200 UDP associations on the one hub thread, checks that 60 KB datagrams survive, that QUIC
+is dropped, and that idle associations are closed. `RelayBenchTest` (device) measures the relay as in the table above.
 
 `AutoTest` (JVM) runs auto mode against a stand-in filtered server: resets, silence and TLS alerts lead to a retry and
 the working method is remembered. Sites that open the first time need one connection and nothing is learned.
