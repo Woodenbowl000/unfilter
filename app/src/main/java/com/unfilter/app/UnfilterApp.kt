@@ -7,6 +7,8 @@ class UnfilterApp : Application() {
     override fun onCreate() {
         super.onCreate()
         prefs = Prefs(this)
+        com.unfilter.app.core.Presets.md5Available =
+            runCatching { com.unfilter.app.core.Native.md5Supported() }.getOrDefault(false)
     }
 
     companion object {

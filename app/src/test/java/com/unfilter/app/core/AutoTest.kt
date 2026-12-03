@@ -138,7 +138,7 @@ class AutoTest {
     @Test fun everythingBlockedEndsLikeWithoutUnfilter() {
         plan = { Act.RESET }
         assertNull(visit("dead.test"))
-        assertEquals(5, conns.get()) // MAX_TRIES attempts, then gives up
+        assertEquals(6, conns.get()) // MAX_TRIES attempts, then gives up
         assertNull(AutoMemory.get("dead.test"))
     }
 

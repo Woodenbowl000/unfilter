@@ -22,12 +22,30 @@ apps ──► Android VpnService (TUN) ──► hev-socks5-tunnel (native, lwI
 * `core/ProxyServer.kt`: local SOCKS5 (random user/password per session). TCP: the first packet goes through
   the planner. UDP: DNS (port 53) is answered over DNS-over-HTTPS, and QUIC (UDP 443) is dropped so browsers use TCP.
 * `core/Desync.kt`: finds the SNI/Host and plans the pieces. The tricks are:
-  * **split**: send the name in separate TCP segments.
+  * **split / multisplit**: send the name in two or three separate TCP segments.
   * **disorder**: one piece with TTL 1, which the kernel resends out of order.
   * **OOB**: an urgent byte the server discards.
-  * **TLS record split**.
-  * **fake**: a decoy with the name scrambled.
+  * **TLS record fragmentation**: the hello rebuilt as two or more TLS records, optionally lined up with TCP
+    segments. The handshake bytes are unchanged, so it is fully standard.
+  * **TLS 1.3 record label**: the record-layer version set to `0x0304`. This field is not part of the handshake.
+  * **fake**: a realistic decoy (see below).
   * **HTTP Host disguise**.
+* **Realistic decoys**: the decoy is the real hello with only the site name swapped for a real, harmless domain of
+  the same length (for example `www.google.com` or `x.microsoft.com`). Every length field stays valid, the browser
+  fingerprint is identical, and the client random and session id are refreshed. Names shorter than 6 characters
+  fall back to scrambling. On kernels with `CONFIG_TCP_MD5SIG`, a "server-dropped" decoy carries a TCP MD5 option
+  that servers discard, so no TTL tuning is needed. The app checks this at start and hides the option otherwise.
+  The test phone (Android 16, kernel 6.12) does not have it.
+* **Measured decoy range** (`core/Hops.kt`): a decoy must pass the filter but die before the site. Instead of a
+  fixed TTL, Unfilter measures each server's distance without root. It opens one TCP connection per TTL from 1 to
+  32 at once, and the smallest TTL that gets an answer is the hop count. It then uses `hops - 2`, capped at 12.
+  The filter sits near the user, while decoys arriving near the server meet route changes and stateful load
+  balancers. Servers within 3 hops (caches inside the ISP) get a plain split instead of a decoy. Measured on the
+  test phone: Google/Cloudflare/X/YouTube 10 hops, Wikipedia 11, Reddit 12, Instagram 13, GitHub 28 (≈120 ms,
+  cached 30 min).
+  On GitHub, a decoy one hop short of the server failed 3 times in 8, because the route length varies (27–29).
+  That is why the margin is two hops. ByeDPI needs the TTL set by hand, and zapret's autottl needs root to read
+  packet TTLs.
 * `jni/unfilter/fake.c`: the fake-packet trick. The decoy is spliced zero-copy (`vmsplice` + `splice`) with a
   low TTL, then the same page is overwritten with the real bytes, so the kernel's retransmission carries the real
   data. This is the same method as ByeDPI's Linux `fake`.
@@ -42,6 +60,23 @@ apps ──► Android VpnService (TUN) ──► hev-socks5-tunnel (native, lwI
 * `core/Finder.kt`: "Find what works". It tries every preset on the test sites and picks the best. Sites that
   don't answer even when asked for a harmless name are reported as blocked by IP, which no trick can fix.
 
+## Research behind the methods
+
+* Niere, Lange, Merget, Somorovsky, *Transport Layer Obscurity: Circumventing SNI Censorship on the TLS-Layer*,
+  IEEE S&P 2025 ([PDF](https://censorbib.nymity.ch/pdf/Niere2025a.pdf)). Table 4 reports TLS record fragmentation
+  beating all three middleboxes of China's GFW and Iran's censor, accepted by 92.8% of the Tranco top 10k. Setting
+  the record-header version to TLS 1.3 beats two of the three GFW middleboxes and Iran, and is accepted by 99.1%.
+  Both work without touching the handshake transcript, which is what a proxy like Unfilter needs. That gives the
+  `tlsrec-multi`, `tls13` and `tlsrec-tcp` presets, and their high place in auto mode's fallbacks.
+* [Record fragmentation write-up](https://upb-syssec.github.io/blog/2023/record-fragmentation/) (Paderborn
+  University): fragmentation alone, or combined with TCP segmentation, bypassed the GFW.
+* Bock et al., *Geneva* (CCS 2019) ([PDF](https://par.nsf.gov/servlets/purl/10124772)): TCP segmentation is the
+  client-side, no-root strategy that generalised across censors.
+* [zapret](https://github.com/bol-van/zapret) (multisplit, hostfakesplit) and ByeDPI: the split and decoy designs.
+* Amnesty International, *Shadows of Control* (2025) ([PDF](https://www.amnesty.org/en/wp-content/uploads/2025/09/ASA3302062025ENGLISH.pdf)):
+  Pakistan's DPI is linked to Geedge Networks. That is a reason to expect GFW-style parsing, against which record
+  fragmentation is the strongest measured technique.
+
 ## Build
 
 Requires JDK 17, Android SDK 35 and NDK 27.0.12077973.
@@ -51,6 +86,10 @@ git submodule update --init --recursive     # hev-socks5-tunnel + its submodules
 gradle testDebugUnitTest assembleDebug      # JVM tests + APK
 gradle connectedDebugAndroidTest            # on-device engine tests (needs internet)
 ```
+
+`PlannerTest` checks that every preset, with the name anywhere in the hello, leaves the handshake bytes exactly
+as the browser wrote them, and only re-frames them. `FakeRaceTest` sends TTL-64 decoys of 16, 600 and 1400 bytes
+and checks that the server always receives the decoy first, so there is no race between sending and rewriting.
 
 `AutoTest` (JVM) runs auto mode against a stand-in filtered server: resets, silence and TLS alerts lead to a retry and
 the working method is remembered. Sites that open the first time need one connection and nothing is learned.

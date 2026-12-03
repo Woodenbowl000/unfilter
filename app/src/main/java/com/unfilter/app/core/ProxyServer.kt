@@ -56,7 +56,8 @@ class ProxyServer(
     val received = AtomicLong()
     val port: Int get() = server.localPort
 
-    private val pool = Executors.newCachedThreadPool { r -> Thread(r, "unfilter-io").apply { isDaemon = true } }
+    // Relay threads only copy buffers: a small stack keeps hundreds of open connections cheap
+    private val pool = Executors.newCachedThreadPool { r -> Thread(null, r, "unfilter-io", 256 * 1024).apply { isDaemon = true } }
     private val live = ConcurrentHashMap.newKeySet<Closeable>()
     @Volatile private var closed = false
 
@@ -277,8 +278,12 @@ class ProxyServer(
         return buf.copyOf(n)
     }
 
-    private fun sendFirst(remote: Socket, first: ByteArray, s: Strategy) {
+    private fun sendFirst(remote: Socket, first: ByteArray, st: Strategy) {
         sent.addAndGet(first.size.toLong())
+        val s = if (!st.needsDistance) st else {
+            val hops = Hops.distance(remote.inetAddress, remote.port)
+            st.forServer(hops).also { log("decoy range for ${remote.inetAddress.hostAddress}: ${hops ?: "?"} hops -> ttl ${it.fakeTtl}${if (it.cuts.none { c -> c.method == Method.FAKE }) " (too close, split instead)" else ""}") }
+        }
         val segs = Planner.plan(first, s)
         if (segs.size == 1 && segs[0].method == null) {
             remote.getOutputStream().write(segs[0].data)
@@ -299,7 +304,7 @@ class ProxyServer(
 
     private companion object {
         /** Methods auto mode tries per connection before giving up. */
-        const val MAX_TRIES = 5
+        const val MAX_TRIES = 6
     }
 
     // ---------------------------------------------------------------- UDP
@@ -412,8 +417,8 @@ class SocketWire(socket: Socket) : Wire, Closeable {
         runCatching { Os.setsockoptInt(fd, IPPROTO_IPV6, IPV6_UNICAST_HOPS, ttl) }
     }
 
-    override fun sendFake(real: ByteArray, fake: ByteArray, ttl: Int, defTtl: Int) {
-        val n = Native.sendFake(pfd.fd, fake, real, ttl, defTtl)
+    override fun sendFake(real: ByteArray, fake: ByteArray, ttl: Int, defTtl: Int, md5: Boolean) {
+        val n = Native.sendFake(pfd.fd, fake, real, ttl, defTtl, md5)
         when {
             n < 0 -> { setTtl(defTtl); send(real) } // kernel refused splice: degrade to a plain send
             n < real.size -> send(real.copyOfRange(n, real.size))

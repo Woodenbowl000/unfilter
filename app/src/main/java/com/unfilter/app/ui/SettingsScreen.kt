@@ -298,7 +298,10 @@ private fun CustomEditor() {
                 Text("${cut.pos.offset}", style = MaterialTheme.typography.titleMedium)
                 IconButton(onClick = { setCut(cut.copy(pos = cut.pos.copy(offset = cut.pos.offset + 1))) }) { Icon(Icons.Filled.Add, "More") }
             }
-            if (cut.method == Method.FAKE) Row(verticalAlignment = Alignment.CenterVertically) {
+            if (cut.method == Method.FAKE) SwitchRowCompact("Measure the decoy range per site (recommended)", s.fakeTtl == Strategy.AUTO_TTL) {
+                save(s.copy(fakeTtl = if (it) Strategy.AUTO_TTL else 8))
+            }
+            if (cut.method == Method.FAKE && s.fakeTtl != Strategy.AUTO_TTL) Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text("Decoy range (TTL)", style = MaterialTheme.typography.bodyMedium)
                     Text("Lower if sites break, higher if the filter still blocks",
@@ -308,9 +311,13 @@ private fun CustomEditor() {
                 Text("${s.fakeTtl}", style = MaterialTheme.typography.titleMedium)
                 IconButton(onClick = { save(s.copy(fakeTtl = (s.fakeTtl + 1).coerceAtMost(30))) }) { Icon(Icons.Filled.Add, "Higher") }
             }
-            SwitchRowCompact("Also split the TLS record at the name", s.tlsRec != null) {
-                save(s.copy(tlsRec = if (it) Pos(1, Anchor.HOST) else null))
+            if (cut.method == Method.FAKE && Presets.md5Available) {
+                SwitchRowCompact("Server drops the decoy (TCP signature)", s.md5) { save(s.copy(md5 = it)) }
             }
+            SwitchRowCompact("Also split the TLS record at the name", s.tlsRecs.isNotEmpty()) {
+                save(s.copy(tlsRecs = if (it) listOf(Pos(1, Anchor.HOST)) else emptyList()))
+            }
+            SwitchRowCompact("Label the record as TLS 1.3", s.rv13) { save(s.copy(rv13 = it)) }
             SwitchRowCompact("Disguise plain-HTTP Host header", s.httpTricks) { save(s.copy(httpTricks = it)) }
         }
     }

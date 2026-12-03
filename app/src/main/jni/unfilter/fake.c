@@ -6,6 +6,10 @@
  * Once it has left, the same page is overwritten with the real bytes and the TTL restored. The server
  * never acknowledged that range, so the kernel retransmits it, reading the page again: now the real data.
  * Same idea as ByeDPI's Linux "fake" method.
+ *
+ * Optionally the decoy also carries a TCP MD5 signature option (RFC 2385). Servers that never agreed to
+ * MD5 drop such segments, so the decoy can travel the full distance (past any filter) without the TTL
+ * having to be tuned to die between the filter and the server.
  */
 #define _GNU_SOURCE
 #include <jni.h>
@@ -25,6 +29,18 @@ static int set_ttl(int fd, int ttl)
     int a = setsockopt(fd, IPPROTO_IP, IP_TTL, &ttl, sizeof(ttl));
     int b = setsockopt(fd, IPPROTO_IPV6, IPV6_UNICAST_HOPS, &ttl, sizeof(ttl));
     return (a == 0 || b == 0) ? 0 : -1;
+}
+
+/* Adds (on) or removes the MD5 signature key for the connected peer. */
+static int set_md5(int fd, int on)
+{
+    struct tcp_md5sig md5;
+    memset(&md5, 0, sizeof(md5));
+    socklen_t alen = sizeof(md5.tcpm_addr);
+    if (getpeername(fd, (struct sockaddr *)&md5.tcpm_addr, &alen) < 0)
+        return -1;
+    md5.tcpm_keylen = on ? 5 : 0;
+    return setsockopt(fd, IPPROTO_TCP, TCP_MD5SIG, &md5, sizeof(md5));
 }
 
 /* Waits (up to ~50 ms) until the kernel has put everything queued on the wire. */
@@ -48,7 +64,7 @@ static void wait_sent(int fd)
 
 JNIEXPORT jint JNICALL
 Java_com_unfilter_app_core_Native_sendFake(JNIEnv *env, jclass cls, jint fd, jbyteArray jfake,
-                                           jbyteArray jreal, jint ttl, jint def_ttl)
+                                           jbyteArray jreal, jint ttl, jint def_ttl, jboolean md5)
 {
     jsize len = (*env)->GetArrayLength(env, jreal);
     if (len <= 0 || (*env)->GetArrayLength(env, jfake) != len)
@@ -66,8 +82,15 @@ Java_com_unfilter_app_core_Native_sendFake(JNIEnv *env, jclass cls, jint fd, jby
     }
 
     (*env)->GetByteArrayRegion(env, jfake, 0, len, (jbyte *)p);
+    /* Without the signature the decoy would reach the server: refuse before sending anything */
+    if (md5 && set_md5(fd, 1) < 0) {
+        result = -errno;
+        goto out_map;
+    }
     if (set_ttl(fd, ttl) < 0) {
         result = -errno;
+        if (md5)
+            set_md5(fd, 0);
         goto out_map;
     }
 
@@ -80,6 +103,8 @@ Java_com_unfilter_app_core_Native_sendFake(JNIEnv *env, jclass cls, jint fd, jby
     wait_sent(fd);
     (*env)->GetByteArrayRegion(env, jreal, 0, len, (jbyte *)p);
     set_ttl(fd, def_ttl);
+    if (md5)
+        set_md5(fd, 0); /* the retransmission of the real bytes goes out unsigned */
 
 out_map:
     munmap(p, len);
@@ -97,4 +122,25 @@ Java_com_unfilter_app_core_Native_getTtl(JNIEnv *env, jclass cls, jint fd)
     if (getsockopt(fd, IPPROTO_IP, IP_TTL, &ttl, &len) < 0 || ttl <= 0 || ttl > 255)
         return 64;
     return ttl;
+}
+
+/* Whether this kernel lets apps set TCP MD5 keys (CONFIG_TCP_MD5SIG). */
+JNIEXPORT jboolean JNICALL
+Java_com_unfilter_app_core_Native_md5Supported(JNIEnv *env, jclass cls)
+{
+    int fd = socket(AF_INET6, SOCK_STREAM, 0);
+    if (fd < 0)
+        return JNI_FALSE;
+    struct tcp_md5sig md5;
+    memset(&md5, 0, sizeof(md5));
+    struct sockaddr_in6 *a = (struct sockaddr_in6 *)&md5.tcpm_addr;
+    a->sin6_family = AF_INET6;
+    a->sin6_addr.s6_addr[10] = 0xff; /* ::ffff:127.0.0.1 */
+    a->sin6_addr.s6_addr[11] = 0xff;
+    a->sin6_addr.s6_addr[12] = 127;
+    a->sin6_addr.s6_addr[15] = 1;
+    md5.tcpm_keylen = 5;
+    int ok = setsockopt(fd, IPPROTO_TCP, TCP_MD5SIG, &md5, sizeof(md5)) == 0;
+    close(fd);
+    return ok ? JNI_TRUE : JNI_FALSE;
 }
