@@ -65,6 +65,9 @@ object AutoMemory {
 
     fun get(site: String): Strategy? = map[site]
 
+    /** Everything learned, sorted by site. */
+    fun entries(): List<Pair<String, Strategy>> = map.entries.map { it.key to it.value }.sortedBy { it.first }
+
     fun remember(site: String, s: Strategy) {
         if (map.size >= MAX && !map.containsKey(site)) map.keys.firstOrNull()?.let { map.remove(it) }
         map[site] = s

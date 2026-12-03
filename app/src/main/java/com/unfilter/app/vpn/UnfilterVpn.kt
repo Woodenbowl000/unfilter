@@ -82,11 +82,12 @@ class UnfilterVpn : VpnService() {
             val p = ProxyServer(
                 strategy = prefs.strategy,
                 fallbacks = prefs.fallbacks,
+                rules = prefs.rules,
                 dns = DnsResolver(prefs.dns),
                 blockQuic = prefs.blockQuic,
                 auth = user to pass, // other apps on the phone can't use our proxy
                 virtual = setOf(InetAddress.getByName(DNS_V4)),
-                log = if (isDebuggable()) { m -> Log.d(TAG, m) } else { _ -> },
+                log = if (isDebuggable()) { m -> Log.d(TAG, m) } else null,
             ).start()
             proxy = p
 
@@ -147,9 +148,10 @@ class UnfilterVpn : VpnService() {
             proxy = ProxyServer(
                 strategy = prefs.strategy,
                 fallbacks = prefs.fallbacks,
+                rules = prefs.rules,
                 dns = DnsResolver(prefs.dns),
                 blockQuic = prefs.blockQuic,
-                log = if (isDebuggable()) { m -> Log.d(TAG, m) } else { _ -> },
+                log = if (isDebuggable()) { m -> Log.d(TAG, m) } else null,
                 listenPort = prefs.proxyPort,
             ).start()
             proxyOnly = true
@@ -277,6 +279,7 @@ class UnfilterVpn : VpnService() {
         fun applyStrategy() {
             proxy?.strategy = UnfilterApp.prefs.strategy
             proxy?.fallbacks = UnfilterApp.prefs.fallbacks
+            proxy?.rules = UnfilterApp.prefs.rules
         }
 
         /** Bytes [sent, received] through the running proxy, or null when off. */

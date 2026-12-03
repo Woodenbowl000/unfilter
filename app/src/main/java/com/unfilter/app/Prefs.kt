@@ -4,6 +4,8 @@ import android.content.Context
 import androidx.compose.runtime.mutableStateOf
 import com.unfilter.app.core.DnsMode
 import com.unfilter.app.core.Presets
+import com.unfilter.app.core.SiteRule
+import com.unfilter.app.core.SiteRules
 import com.unfilter.app.core.Strategy
 import kotlin.properties.ReadWriteProperty
 import kotlin.reflect.KProperty
@@ -51,6 +53,8 @@ class Prefs(ctx: Context) {
     var auto by bool("auto", true)
     /** Methods auto mode learned per site (see AutoMemory). Saved when the connection stops. */
     var learned by lines("learned", emptyList())
+    /** Per-site rules, "site<TAB>value" (see SiteRules). */
+    var siteRules by lines("site_rules", emptyList())
     var mode by Pref("mode", Mode.VPN, { s -> Mode.entries.firstOrNull { it.name == s } }, { it.name })
     var proxyPort by Pref("proxy_port", 1080, { it?.toIntOrNull() }, { it.toString() })
     /** One-line result of the last "Find what works", shown on the home screen. */
@@ -61,6 +65,18 @@ class Prefs(ctx: Context) {
 
     val methodName: String
         get() = if (presetId == Presets.CUSTOM_ID) "Custom" else Presets.byId(presetId)?.name ?: "Record split + disorder"
+
+    /** The rules ready for the proxy ("custom" means the Custom method as currently set). */
+    val rules: SiteRules
+        get() = SiteRules(SiteRules.parse(siteRules)) { v -> if (v == Presets.CUSTOM_ID) custom else SiteRules.resolveBasic(v) }
+
+    /** Name of a rule value for display. */
+    fun ruleName(value: String): String = when {
+        value == SiteRule.DIRECT -> "No tricks"
+        value == Presets.CUSTOM_ID -> "Custom"
+        value.startsWith("s:") -> runCatching { Strategy.decode(value.removePrefix("s:")).describe() }.getOrDefault("?")
+        else -> Presets.byId(value)?.name ?: "Unknown method"
+    }
 
     /** Fallback methods for auto mode, or none when it's off. */
     val fallbacks: List<Strategy> get() = if (auto) Presets.autoFallbacks else emptyList()

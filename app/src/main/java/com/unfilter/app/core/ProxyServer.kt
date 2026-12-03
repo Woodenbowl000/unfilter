@@ -44,15 +44,17 @@ class ProxyServer(
     private val dns: DnsResolver,
     /** Auto mode: methods to fall back on when a site doesn't answer properly. Empty = off. */
     @Volatile var fallbacks: List<Strategy> = emptyList(),
+    /** The user's per-site choices; a pinned site always uses its method and skips auto mode. */
+    @Volatile var rules: SiteRules = SiteRules.NONE,
     private val blockQuic: Boolean = true,
     private val auth: Pair<String, String>? = null,
     /** Addresses that only exist inside the tunnel (the virtual DNS server); TCP to them is refused at once. */
     private val virtual: Set<InetAddress> = emptySet(),
     /** Diagnostics sink (debug builds log to logcat). */
-    private val log: (String) -> Unit = {},
+    log: ((String) -> Unit)? = null,
     /** 0 = any free port. */
     listenPort: Int = 0,
-    /** Ports whose connections auto mode may retry (the app always speaks first on these). */
+    /** Ports where the app always speaks first (HTTP, HTTPS): auto mode may retry them, and no check is needed. */
     private val autoPorts: Set<Int> = setOf(80, 443),
     /** How long auto mode waits for the server's first answer before trying the next method. */
     private val autoTimeoutMs: Int = 4000,
@@ -61,6 +63,10 @@ class ProxyServer(
     /** A UDP association with no datagrams for this long is closed (the tunnel opens a new one if needed). */
     private val udpIdleMs: Long = 60_000,
 ) : Closeable {
+    private val logger = log
+    /** Messages are only built when someone listens (debug builds). */
+    private inline fun log(msg: () -> String) { logger?.invoke(msg()) }
+
     private val server = ServerSocket(listenPort, 256, InetAddress.getByName("127.0.0.1"))
     /** Bytes moved by the Java side (first packets, auto checks, Java relay). */
     private val sent = AtomicLong()
@@ -93,17 +99,23 @@ class ProxyServer(
     @Volatile private var closed = false
 
     fun start(): ProxyServer {
-        pool.execute {
-            while (!closed) {
-                val c = try {
-                    server.accept()
-                } catch (e: IOException) {
-                    if (closed) break else continue
-                }
-                pool.execute { handle(c) }
-            }
-        }
+        pool.execute(::acceptOne)
         return this
+    }
+
+    /**
+     * Leader/follower: the thread that accepts a connection handles it itself, after passing the
+     * accepting role to another pool thread. No thread hand-off sits between accept and the handshake.
+     */
+    private fun acceptOne() {
+        val c = try {
+            server.accept()
+        } catch (e: IOException) {
+            if (!closed) pool.execute(::acceptOne)
+            return
+        }
+        if (!closed) pool.execute(::acceptOne)
+        handle(c)
     }
 
     override fun close() {
@@ -138,7 +150,7 @@ class ProxyServer(
             if (!relayAlive) { a.close(); b.close(); return true } // shutting down: just let it close
             Native.relayAdd(relay, a.detachFd(), b.detachFd())
         }
-        if (r != 0) log("relay refused a connection ($r), using Java")
+        if (r != 0) log { "relay refused a connection ($r), using Java" }
         return r == 0
     }
 
@@ -193,8 +205,9 @@ class ProxyServer(
             val inp = DataInputStream(client.getInputStream())
             val out = client.getOutputStream()
 
-            if (inp.read() != 5) return
-            val methods = ByteArray(inp.readUnsignedByte()).also { inp.readFully(it) }
+            val greeting = ByteArray(2).also { inp.readFully(it) }
+            if (greeting[0] != 5.toByte()) return
+            val methods = ByteArray(greeting[1].toInt() and 0xff).also { inp.readFully(it) }
             if (auth != null) {
                 if (2.toByte() !in methods) { out.write(byteArrayOf(5, 0xff.toByte())); return }
                 out.write(byteArrayOf(5, 2))
@@ -209,28 +222,35 @@ class ProxyServer(
                 out.write(byteArrayOf(5, 0))
             }
 
-            val ver = inp.read(); val cmd = inp.read(); inp.read()
-            if (ver != 5) { log("bad request version $ver"); return }
-            val (name, ip) = readAddress(inp, inp.read())
-            val port = inp.readUnsignedShort()
-            log("cmd=$cmd ${name ?: ip?.hostAddress}:$port")
+            val head = ByteArray(4).also { inp.readFully(it) } // VER CMD RSV ATYP
+            if (head[0] != 5.toByte()) { log { "bad request version ${head[0]}" }; return }
+            val cmd = head[1].toInt()
+            val (name, ip, port) = readAddress(inp, head[3].toInt())
+            log { "cmd=$cmd ${name ?: ip?.hostAddress}:$port" }
             when (cmd) {
                 1 -> connect(client, inp, out, name, ip, port)
                 3 -> kept = associate(client, out)
                 else -> reply(out, 7)
             }
         } catch (e: Exception) {
-            log("session error: $e")
+            log { "session error: $e" }
         } finally {
             if (!kept) release(client)
         }
     }
 
-    private fun readAddress(inp: DataInputStream, atyp: Int): Pair<String?, InetAddress?> = when (atyp) {
-        1 -> null to InetAddress.getByAddress(ByteArray(4).also { inp.readFully(it) })
-        4 -> null to InetAddress.getByAddress(ByteArray(16).also { inp.readFully(it) })
-        3 -> String(ByteArray(inp.readUnsignedByte()).also { inp.readFully(it) }, Charsets.ISO_8859_1) to null
-        else -> throw IOException("bad address type $atyp")
+    /** Address and port in one or two reads: (name, ip, port). */
+    private fun readAddress(inp: DataInputStream, atyp: Int): Triple<String?, InetAddress?, Int> {
+        fun port(b: ByteArray, at: Int) = ((b[at].toInt() and 0xff) shl 8) or (b[at + 1].toInt() and 0xff)
+        return when (atyp) {
+            1 -> ByteArray(6).also { inp.readFully(it) }.let { Triple(null, InetAddress.getByAddress(it.copyOf(4)), port(it, 4)) }
+            4 -> ByteArray(18).also { inp.readFully(it) }.let { Triple(null, InetAddress.getByAddress(it.copyOf(16)), port(it, 16)) }
+            3 -> {
+                val b = ByteArray(inp.readUnsignedByte() + 2).also { inp.readFully(it) }
+                Triple(String(b, 0, b.size - 2, Charsets.ISO_8859_1), null, port(b, b.size - 2))
+            }
+            else -> throw IOException("bad address type $atyp")
+        }
     }
 
     private fun reply(out: OutputStream, rep: Int, addr: InetAddress? = null, port: Int = 0) {
@@ -247,41 +267,46 @@ class ProxyServer(
         if (targets.first() in virtual) { reply(out, 5); return }
 
         var remote = open(targets, port)
-        if (remote == null) { log("connect failed ${targets.first()}:$port"); reply(out, 5); return }
+        if (remote == null) { log { "connect failed ${targets.first()}:$port" }; reply(out, 5); return }
         try {
             reply(out, 0)
             client.soTimeout = 0
             val fb = fallbacks
-            val auto = fb.isNotEmpty() && port in autoPorts
-            if (relay == 0L && !auto) {
+            val web = port in autoPorts
+            if (relay == 0L && !web) {
                 // Java relay: server -> app runs from the start, so protocols where the server talks first work
                 val back = startBack(client, remote)
                 val first = readFirst(inp, client) ?: return
-                sendFirst(remote, first, strategy)
+                sendFirst(remote, first, rules.match(AutoCheck.siteName(first) ?: name) ?: strategy)
                 forward(inp, remote, back)
                 return
             }
-            if (!auto) {
-                when (appSpeaksFirst(client, remote)) {
-                    null -> return
-                    true -> sendFirst(remote, readFirst(inp, client) ?: return, strategy)
-                    false -> {} // the server talks first: nothing to reshape
-                }
+            // On web ports the app always speaks first: skip the check (most connections, fastest path)
+            when (if (web) true else appSpeaksFirst(client, remote)) {
+                null -> return
+                false -> { relayRest(client, inp, remote); return } // the server talks first: nothing to reshape
+                true -> {}
+            }
+            val first = readFirst(inp, client) ?: return
+            val siteName = AutoCheck.siteName(first) ?: name
+            val pinned = rules.match(siteName)
+            if (pinned != null) {
+                log { "rule: $siteName -> ${pinned.describe()}" }
+                sendFirst(remote, first, pinned)
                 relayRest(client, inp, remote)
                 return
             }
-            val first = readFirst(inp, client) ?: return
-            val check = AutoCheck.of(first)
+            val check = if (fb.isNotEmpty() && web) AutoCheck.of(first) else null
             if (check == null) {
                 sendFirst(remote, first, strategy)
                 relayRest(client, inp, remote)
                 return
             }
-            val site = AutoCheck.siteName(first) ?: name ?: targets.first().hostAddress ?: "?"
+            val site = siteName ?: targets.first().hostAddress ?: "?"
             remote = sendWithRetries(remote, first, check, site, fb, targets, port, out) ?: return
             relayRest(client, inp, remote)
         } catch (e: Exception) {
-            log("relay error ${remote?.inetAddress}:$port: $e")
+            log { "relay error ${remote?.inetAddress}:$port: $e" }
         } finally {
             remote?.let { release(it) }
         }
@@ -321,7 +346,7 @@ class ProxyServer(
             val why = try {
                 sendFirst(sock, first, st)
                 if (i == order.lastIndex) {
-                    if (i > 0) { log("auto: $site, trying last method ${st.describe()}"); AutoMemory.forget(site) }
+                    if (i > 0) { log { "auto: $site, trying last method ${st.describe()}" }; AutoMemory.forget(site) }
                     return sock
                 }
                 sock.soTimeout = autoTimeoutMs
@@ -335,10 +360,10 @@ class ProxyServer(
                 appOut.write(buf, 0, n)
                 received.addAndGet(n.toLong())
                 if (st == preferred) AutoMemory.forget(site) else AutoMemory.remember(site, st)
-                if (i > 0) log("auto: $site works with ${st.describe()}")
+                if (i > 0) log { "auto: $site works with ${st.describe()}" }
                 return sock
             }
-            log("auto: $site blocked with ${st.describe()} ($why)")
+            log { "auto: $site blocked with ${st.describe()} ($why)" }
             release(sock)
         }
         return null
@@ -387,7 +412,7 @@ class ProxyServer(
         sent.addAndGet(first.size.toLong())
         val s = if (!st.needsDistance) st else {
             val hops = Hops.distance(remote.inetAddress, remote.port)
-            st.forServer(hops).also { log("decoy range for ${remote.inetAddress.hostAddress}: ${hops ?: "?"} hops -> ttl ${it.fakeTtl}${if (it.cuts.none { c -> c.method == Method.FAKE }) " (too close, split instead)" else ""}") }
+            st.forServer(hops).also { log { "decoy range for ${remote.inetAddress.hostAddress}: ${hops ?: "?"} hops -> ttl ${it.fakeTtl}${if (it.cuts.none { c -> c.method == Method.FAKE }) " (too close, split instead)" else ""}" } }
         }
         val segs = Planner.plan(first, s)
         if (segs.size == 1 && segs[0].method == null) {
@@ -507,7 +532,7 @@ class ProxyServer(
                     }
                 }
             } catch (e: Exception) {
-                log("udp hub stopped: $e")
+                log { "udp hub stopped: $e" }
             } finally {
                 all.forEach { closeAssoc(it) }
                 all.clear()

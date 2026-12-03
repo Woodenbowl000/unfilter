@@ -67,6 +67,9 @@ apps ──► Android VpnService (TUN) ──► hev-socks5-tunnel (native, lwI
   remembered and saved across restarts.
 * **Proxy mode**: instead of the VPN, Unfilter can run only the SOCKS5 proxy on `127.0.0.1:1080` (port configurable,
   no password). It can be used by AdGuard, Telegram or a browser, and leaves Android's VPN slot free.
+* **Site rules** (`core/SiteRules.kt`, Settings → Site rules): pin a method to a site and its subdomains, or "No
+  tricks". The most specific rule wins. Pinned sites skip auto mode. The same screen lists what auto mode has learned,
+  each with a Pin or Forget button.
 * `core/Finder.kt`: "Find what works". It tries every preset on the test sites and picks the best. Sites that
   don't answer even when asked for a harmless name are reported as blocked by IP, which no trick can fix.
 
@@ -83,6 +86,23 @@ Measured on the test phone (`RelayBenchTest`, local servers so the network isn't
 
 Integrity: 32 parallel 4 MB echo transfers, checked with CRC32, all intact. Server-first protocols and half-close
 are covered by their own tests.
+
+## Head-to-head with ByeDPIAndroid 1.2.0
+
+Run on the test phone (`CompetitorBenchTest`) against ByeDPIAndroid in proxy mode, with its default settings (its
+desync applies only to HTTP/HTTPS, so the test traffic measures the plain relay). Same client, same local servers,
+alternating runs.
+
+| | Unfilter 0.5 | ByeDPIAndroid 1.2.0 |
+|---|---|---|
+| bulk throughput (median, 3 rounds) | **1152–1200 MB/s** | 695–711 MB/s |
+| proxy CPU for the same work | **330–350 ms** | 1090–1230 ms |
+| half-close (app finishes sending, still gets the answer) | **works** | broken: the reply never arrives |
+| 1-byte first packet followed at once by more data, 20 tries | **20/20 intact** | 1–3 lost a byte |
+| connection setup, interleaved, median | 5.3 ms | **4.7 ms** |
+
+ByeDPI sets up a new connection about 0.5 ms faster in this loopback test. Unfilter's tricks run in Kotlin before the
+handoff. On real connections, which take 30–300 ms, that is under 2%.
 
 ## Research behind the methods
 
@@ -114,6 +134,11 @@ gradle connectedDebugAndroidTest            # on-device engine tests (needs inte
 `PlannerTest` checks that every preset, with the name anywhere in the hello, leaves the handshake bytes exactly
 as the browser wrote them, and only re-frames them. `FakeRaceTest` sends TTL-64 decoys of 16, 600 and 1400 bytes
 and checks that the server always receives the decoy first, so there is no race between sending and rewriting.
+
+`SiteRulesTest` (JVM) covers matching (subdomains, most-specific rule, no lookalike domains) and checks through the
+proxy that a pinned site skips auto mode, that "No tricks" forwards the browser's bytes unchanged while other sites
+get the trick, and that rule changes apply live. `RelayBenchTest.tinyFirstPacketArrivesIntact` guards the
+byte-loss case above.
 
 `UdpTest` (JVM) runs 200 UDP associations on the one hub thread, checks that 60 KB datagrams survive, that QUIC
 is dropped, and that idle associations are closed. `RelayBenchTest` (device) measures the relay as in the table above.

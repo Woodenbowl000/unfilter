@@ -65,7 +65,7 @@ import com.unfilter.app.vpn.UnfilterVpn
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SettingsScreen(onBack: () -> Unit, onApps: () -> Unit) {
+fun SettingsScreen(onBack: () -> Unit, onApps: () -> Unit, onSites: () -> Unit) {
     val prefs = UnfilterApp.prefs
     val ctx = LocalContext.current
     Scaffold(
@@ -120,6 +120,24 @@ fun SettingsScreen(onBack: () -> Unit, onApps: () -> Unit) {
                         prefs.dns = m
                         UnfilterVpn.restartIfOn(ctx)
                     }
+                }
+            }
+
+            item("sites") {
+                val n = prefs.siteRules.size
+                Row(
+                    Modifier.fillMaxWidth().clickable(onClick = onSites).padding(horizontal = 20.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Site rules", style = MaterialTheme.typography.bodyLarge)
+                        Text(
+                            (if (n == 0) "Pin a method (or no tricks) to particular sites" else "$n ${if (n == 1) "rule" else "rules"}") +
+                                " · see what auto mode learned",
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null)
                 }
             }
 

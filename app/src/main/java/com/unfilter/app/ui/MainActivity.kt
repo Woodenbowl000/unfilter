@@ -78,19 +78,24 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-enum class Screen { HOME, FINDER, SETTINGS, APPS }
+enum class Screen { HOME, FINDER, SETTINGS, APPS, SITES }
 
 @Composable
 private fun AppRoot(onConnect: () -> Unit, onDisconnect: () -> Unit) {
     var screen by rememberSaveable { mutableStateOf(Screen.HOME) }
-    BackHandler(screen != Screen.HOME) { screen = if (screen == Screen.APPS) Screen.SETTINGS else Screen.HOME }
+    BackHandler(screen != Screen.HOME) {
+        screen = if (screen == Screen.APPS || screen == Screen.SITES) Screen.SETTINGS else Screen.HOME
+    }
     when (screen) {
         Screen.HOME -> HomeScreen(
             onConnect = onConnect, onDisconnect = onDisconnect,
             onFinder = { screen = Screen.FINDER }, onSettings = { screen = Screen.SETTINGS },
         )
         Screen.FINDER -> FinderScreen(onBack = { screen = Screen.HOME })
-        Screen.SETTINGS -> SettingsScreen(onBack = { screen = Screen.HOME }, onApps = { screen = Screen.APPS })
+        Screen.SETTINGS -> SettingsScreen(
+            onBack = { screen = Screen.HOME }, onApps = { screen = Screen.APPS }, onSites = { screen = Screen.SITES },
+        )
+        Screen.SITES -> SitesScreen(onBack = { screen = Screen.SETTINGS })
         Screen.APPS -> AppsScreen(onBack = { screen = Screen.SETTINGS })
     }
 }

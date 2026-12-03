@@ -130,6 +130,23 @@ class RelayBenchTest {
         banner.close()
     }
 
+    /**
+     * A 1-byte first packet followed at once by more data must arrive byte for byte. (ByeDPIAndroid 1.2.0
+     * lost a byte here in 1-3 of 20 tries on the test phone; see CompetitorBenchTest.)
+     */
+    @Test fun tinyFirstPacketArrivesIntact() {
+        repeat(30) { k ->
+            val total = 1 + 8 + 65536
+            val sent = ByteArray(total) { (it * 31 + k).toByte() }
+            val srv = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
+            val got = java.io.ByteArrayOutputStream()
+            val t = thread { runCatching { srv.accept().use { c -> c.soTimeout = 3000; val b = ByteArray(65536); val i = c.getInputStream(); while (got.size() < total) { val n = i.read(b); if (n < 0) break; got.write(b, 0, n) } } } }
+            open(srv.localPort).use { s -> s.tcpNoDelay = true; val o = s.getOutputStream(); o.write(sent, 0, 1); o.write(sent, 1, 8); o.write(sent, 9, 65536); t.join(5000) }
+            srv.close()
+            assertTrue("try $k: got ${got.size()} of $total bytes", got.toByteArray().contentEquals(sent))
+        }
+    }
+
     /** The app closes its sending side and still gets the whole answer (HTTP/1.0-style uploads). */
     @Test fun halfCloseDeliversTheAnswer() {
         open(sink.localPort).use { s ->
