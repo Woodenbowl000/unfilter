@@ -1,14 +1,29 @@
 # Unfilter
 
-An Android app that gets past DPI (deep packet inspection) site blocking, in the spirit of ByeDPI,
-with its own bypass engine and a one-button interface.
+Unfilter is an open-source Android app that helps you open sites blocked by deep packet inspection (DPI).
+It runs on your phone and connects directly to websites. **Websites can still see your public IP address.**
+
+**[Download Unfilter 0.5.0 for Android](https://github.com/Woodenbowl000/unfilter/releases/download/v0.5.0/Unfilter-0.5.0.apk)** · [Release notes and SHA-256](https://github.com/Woodenbowl000/unfilter/releases/tag/v0.5.0) · [Report a bug](https://github.com/Woodenbowl000/unfilter/issues/new)
+
+## Try it on Android 7.0 or later
+
+1. Download and open the APK on your phone. If Android asks, allow your browser or file manager to install it.
+2. Open Unfilter, tap the power button, and approve Android’s VPN request. Unfilter uses this permission to process traffic locally.
+3. Try opening a site you had trouble reaching. Auto mode tries other methods when a connection fails and remembers what worked.
+
+To choose a method for one site and its subdomains, open **Settings → Site rules**.
+
+## Help improve Unfilter
+
+**Testing on a phone?** [Open an issue](https://github.com/Woodenbowl000/unfilter/issues/new) with your device model, Android version, Unfilter version, and whether you used Wi-Fi or mobile data. Describe what you expected and what happened. Leave out browsing history, credentials, and private URLs.
+
+**Contributing code?** [Build the app](#build) and run the JVM tests. A small pull request with a failing test that reproduces a bug is welcome, even if you’re still working on the fix.
+
+## How it works
 
 Filters usually read the site name from the first packet of each connection (the TLS ClientHello SNI,
 or the HTTP `Host` header). Unfilter reshapes that packet on the phone so the filter can't read it,
-while the real server still receives the exact bytes. There is no remote server: traffic goes straight
-to the sites, the IP address doesn't change, and it is not a privacy VPN.
-
-## How it works
+while the real server still receives the exact bytes.
 
 ```
 apps ──► Android VpnService (TUN) ──► hev-socks5-tunnel (native, lwIP) ──► ProxyServer (127.0.0.1)
