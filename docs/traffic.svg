@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 244" width="760" height="244" role="img" aria-labelledby="title">
+  <title id="title">Android apps connect through a local tunnel and proxy directly to websites</title>
+  <rect width="760" height="244" rx="16" fill="#101c30"/>
+  <rect x="20" y="20" width="548" height="204" rx="12" fill="#192d47" stroke="#395571"/>
+  <g font-family="Segoe UI,Arial,sans-serif" fill="#f1f6ff">
+    <text x="40" y="51" fill="#8bd6ff" font-size="15" font-weight="bold" letter-spacing="2">ON YOUR PHONE</text>
+    <g stroke="#6edfc4" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M104 112H171m-8-7 8 7-8 7M313 112h55m-8-7 8 7-8 7M546 112h71m-8-7 8 7-8 7"/>
+      <rect x="54" y="83" width="36" height="58" rx="7"/>
+      <path d="M69 133h6"/>
+      <circle cx="677" cy="112" r="29"/>
+      <ellipse cx="677" cy="112" rx="13" ry="29"/>
+      <path d="M648 112h58"/>
+    </g>
+    <rect x="180" y="77" width="133" height="70" rx="9" fill="#274565"/>
+    <rect x="377" y="77" width="169" height="70" rx="9" fill="#11564f"/>
+    <g text-anchor="middle" font-size="19" font-weight="bold">
+      <text x="72" y="178">Apps</text>
+      <text x="246" y="107">VPN service</text>
+      <text x="461" y="107">Local proxy</text>
+      <text x="677" y="178">Website</text>
+    </g>
+    <g text-anchor="middle" font-size="16" fill="#d4e6f9">
+      <text x="246" y="131">TUN to SOCKS</text>
+      <text x="461" y="131">127.0.0.1</text>
+      <text x="246" y="178">Routes traffic</text>
+      <text x="461" y="178">Reshapes packets</text>
+      <text x="677" y="201">Sees your IP</text>
+    </g>
+  </g>
+</svg>

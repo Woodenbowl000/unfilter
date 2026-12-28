@@ -1,9 +1,16 @@
 # Unfilter
 
+[![Latest release](https://img.shields.io/github/v/release/Woodenbowl000/unfilter?color=1263ba)](https://github.com/Woodenbowl000/unfilter/releases/latest)
+[![Release downloads](https://img.shields.io/github/downloads/Woodenbowl000/unfilter/total?label=downloads)](https://github.com/Woodenbowl000/unfilter/releases)
+[![Android 7.0 and up](https://img.shields.io/badge/Android-7.0%2B-20825d)](#try-it-on-android-70-or-later)
+[![MIT license](https://img.shields.io/badge/license-MIT-20825d)](LICENSE)
+
 Unfilter is an open-source Android app that helps you open sites blocked by deep packet inspection (DPI).
 It runs on your phone and connects directly to websites. **Websites can still see your public IP address.**
 
-**[Download Unfilter 0.5.0 for Android](https://github.com/Woodenbowl000/unfilter/releases/download/v0.5.0/Unfilter-0.5.0.apk)** · [Release notes and SHA-256](https://github.com/Woodenbowl000/unfilter/releases/tag/v0.5.0) · [Report a bug](https://github.com/Woodenbowl000/unfilter/issues/new)
+[![Download Unfilter 0.5.0 for Android](docs/download.svg)](https://github.com/Woodenbowl000/unfilter/releases/download/v0.5.0/Unfilter-0.5.0.apk)
+
+[Contribute](CONTRIBUTING.md) · [Release notes and SHA-256](https://github.com/Woodenbowl000/unfilter/releases/tag/v0.5.0) · [Report a bug](https://github.com/Woodenbowl000/unfilter/issues/new)
 
 ## Try it on Android 7.0 or later
 
@@ -25,14 +32,7 @@ Filters usually read the site name from the first packet of each connection (the
 or the HTTP `Host` header). Unfilter reshapes that packet on the phone so the filter can't read it,
 while the real server still receives the exact bytes.
 
-```
-apps ──► Android VpnService (TUN) ──► hev-socks5-tunnel (native, lwIP) ──► ProxyServer (127.0.0.1)
-                                                                              │ Kotlin: handshake, first packet
-                                                                              │ reshaped, auto-mode check
-                                                                              ▼
-                                                    relay.c: one epoll thread, splice() zero-copy ──► network
-                                                    UdpHub: one NIO thread for every UDP association
-```
+![Android apps connect through a local VPN service and proxy directly to the website.](docs/traffic.svg)
 
 * `vpn/UnfilterVpn.kt`: captures traffic and excludes our own app, so the proxy's sockets reach the real network.
   IPv6 is offered to apps only when the real network has it.
