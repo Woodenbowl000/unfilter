@@ -17,6 +17,7 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import com.unfilter.app.BuildConfig
 import com.unfilter.app.Mode
 import com.unfilter.app.R
 import com.unfilter.app.Status
@@ -87,7 +88,7 @@ class UnfilterVpn : VpnService() {
                 blockQuic = prefs.blockQuic,
                 auth = user to pass, // other apps on the phone can't use our proxy
                 virtual = setOf(InetAddress.getByName(DNS_V4)),
-                log = if (isDebuggable()) { m -> Log.d(TAG, m) } else null,
+                log = if (BuildConfig.DEBUG) { m -> Log.d(TAG, m) } else null,
             ).start()
             proxy = p
 
@@ -124,17 +125,17 @@ class UnfilterVpn : VpnService() {
                   password: '$pass'
                 misc:
                   task-stack-size: 81920
-                """.trimIndent() + "\n" + if (isDebuggable()) {
+                """.trimIndent() + "\n" + if (BuildConfig.DEBUG) {
                     val logFile = File(filesDir, "tunnel.log").also { it.delete() }
                     "  log-file: ${logFile.absolutePath}\n  log-level: info\n"
-                } else "  log-level: warn\n"
+                } else "  log-file: null\n"
             )
             check(TProxyService.TProxyStartService(cfg.absolutePath, fd.fd)) { "Tunnel failed to start" }
             watchNetwork()
             VpnState.status.value = Status.ON
             showNotification()
         } catch (e: Exception) {
-            Log.e(TAG, "start failed", e)
+            if (BuildConfig.DEBUG) Log.e(TAG, "start failed", e)
             stopVpn()
             VpnState.error.value = e.message ?: e.javaClass.simpleName
             stopSelf()
@@ -151,7 +152,7 @@ class UnfilterVpn : VpnService() {
                 rules = prefs.rules,
                 dns = DnsResolver(prefs.dns),
                 blockQuic = prefs.blockQuic,
-                log = if (isDebuggable()) { m -> Log.d(TAG, m) } else null,
+                log = if (BuildConfig.DEBUG) { m -> Log.d(TAG, m) } else null,
                 listenPort = prefs.proxyPort,
             ).start()
             proxyOnly = true
@@ -162,7 +163,7 @@ class UnfilterVpn : VpnService() {
             VpnState.error.value = "Port ${prefs.proxyPort} is already in use by another app. Pick another port in Settings."
             stopSelf()
         } catch (e: Exception) {
-            Log.e(TAG, "proxy start failed", e)
+            if (BuildConfig.DEBUG) Log.e(TAG, "proxy start failed", e)
             stopVpn()
             VpnState.error.value = e.message ?: e.javaClass.simpleName
             stopSelf()
@@ -208,7 +209,6 @@ class UnfilterVpn : VpnService() {
         netWatch = cb
     }
 
-    private fun isDebuggable() = applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
 
     private fun openAppIntent() = PendingIntent.getActivity(
         this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
@@ -247,7 +247,7 @@ class UnfilterVpn : VpnService() {
             )
         } catch (e: Exception) {
             // Not fatal: a running VPN keeps the process alive anyway
-            Log.w(TAG, "startForeground failed", e)
+            if (BuildConfig.DEBUG) Log.w(TAG, "startForeground failed", e)
         }
     }
 
